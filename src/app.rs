@@ -245,9 +245,14 @@ impl App {
                 if std::mem::replace(self.held.get_mut(key)?, true) {
                     return None;
                 }
-                // A covered key doesn't open the thread that is hidden under the message.
-                if key == 0 && self.covers_key() && self.message.take().is_some() {
-                    return None;
+                // A covered key doesn't open the thread that is hidden under the message or notice.
+                if key == 0 && self.covers_key() {
+                    if self.message.take().is_some() {
+                        return None;
+                    }
+                    if self.notice().is_some() {
+                        return None;
+                    }
                 }
                 let id = self.thread_on(key)?.to_owned();
                 return Some(Command::Open(self.target(id)));
@@ -471,7 +476,22 @@ impl App {
     }
 
     fn notice(&self) -> Option<Tile> {
+        let remotes_without_token = self
+            .view
+            .health
+            .remotes
+            .iter()
+            .filter(|phase| **phase == Phase::NeedsToken)
+            .count();
         match self.view.phase {
+            // Their threads are missing, and only the user can fix it once renewing has failed.
+            Phase::Live if remotes_without_token > 0 => Some(Tile::notice(
+                "NO TOKEN",
+                &match remotes_without_token {
+                    1 => "1 remote, see tray".to_owned(),
+                    count => format!("{count} remotes, see tray"),
+                },
+            )),
             Phase::Live if (0..self.layout.keys).all(|key| self.thread_on(key).is_none()) => {
                 Some(match &self.filter {
                     Some(id) => Tile::notice("NO THREADS", self.project_name(Some(id))),
@@ -617,6 +637,7 @@ mod tests {
                 ("p1".to_owned(), "Alpha".to_owned()),
                 ("p2".to_owned(), "Beta".to_owned()),
             ])),
+            expires_at: None,
             health: Default::default(),
         }
     }
@@ -867,6 +888,21 @@ mod tests {
         assert_eq!(button(&mut app, NEEDS_YOU), None);
         assert!(app.screen().tiles[0] == Tile::notice("ALL CLEAR", "Nothing needs you"));
         assert_eq!(press(&mut app, 0), None);
+        assert_eq!(press(&mut app, 0).as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn a_remote_without_a_token_is_shown_over_key_one() {
+        let threads = [working("busy"), idle("quiet", "2030-01-01T00:00:00Z")];
+        let mut app = app_with(&threads);
+        let mut lacking = view(Phase::Live, &threads);
+        lacking.health.remotes = vec![Phase::Live, Phase::NeedsToken, Phase::NeedsToken];
+        app.update(lacking, Timestamp::UNIX_EPOCH);
+        assert!(app.screen().tiles[0] == Tile::notice("NO TOKEN", "2 remotes, see tray"));
+        assert_eq!(press(&mut app, 0), None);
+        assert_eq!(press(&mut app, 1).as_deref(), Some("quiet"));
+
+        app.update(view(Phase::Live, &threads), Timestamp::UNIX_EPOCH);
         assert_eq!(press(&mut app, 0).as_deref(), Some("busy"));
     }
 

@@ -13,6 +13,7 @@ use crate::{login, t3, win};
 
 const POLL: Duration = Duration::from_millis(250);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const RENEW: &str = "Renew T3 tokens";
 pub const ICON_SIZE: u32 = 32;
 
 pub struct Tray {
@@ -69,7 +70,7 @@ fn serve(t3_home: &Path, data: &Path, updates: &Receiver<String>) -> Result<(), 
     let menu = Menu::new();
     let status = MenuItem::new("Starting", false, None);
     let settings = MenuItem::new("Settings...", true, None);
-    let token = MenuItem::new("Set up or renew T3 token", true, None);
+    let token = MenuItem::new(RENEW, true, None);
     let open_log = MenuItem::new("Open log", true, None);
     let login = CheckMenuItem::new("Start at login", true, login::is_on(), None);
     let quit = MenuItem::new("Quit", true, None);
@@ -95,7 +96,7 @@ fn serve(t3_home: &Path, data: &Path, updates: &Receiver<String>) -> Result<(), 
         .map_err(|_| "cannot create the icon")?;
     log!("tray: ready");
 
-    let mut setup: Option<JoinHandle<()>> = None;
+    let mut setup: Option<JoinHandle<t3::auth::Outcome>> = None;
     loop {
         win::pump_messages(POLL);
 
@@ -135,18 +136,20 @@ fn serve(t3_home: &Path, data: &Path, updates: &Receiver<String>) -> Result<(), 
                 // The menu flips its own check mark, so show what the registry really says.
                 login.set_checked(login::is_on());
             } else if event.id == *token.id() && setup.is_none() {
+                // Each remote takes an SSH round trip or two, so show that something is happening.
                 token.set_enabled(false);
+                token.set_text("Renewing T3 tokens...");
                 let (home, data) = (t3_home.to_owned(), data.to_owned());
-                setup = Some(std::thread::spawn(move || {
-                    if let Err(error) = t3::auth::setup(&home, &data) {
-                        log!("auth: {error}");
-                    }
-                }));
+                setup = Some(std::thread::spawn(move || t3::auth::setup(&home, &data)));
             }
         }
 
-        if setup.as_ref().is_some_and(JoinHandle::is_finished) {
-            setup = None;
+        if let Some(done) = setup.take_if(|running| running.is_finished()) {
+            let result = done.join().map_or_else(
+                |_| "failed (see the log)".to_owned(),
+                |outcome| outcome.summary(),
+            );
+            token.set_text(format!("{RENEW} (last: {result})"));
             token.set_enabled(true);
         }
     }

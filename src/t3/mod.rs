@@ -14,7 +14,7 @@ pub mod wire;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -40,6 +40,8 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 // Each remote attempt costs SSH connections, so those back off further.
 const MAX_REMOTE_BACKOFF: Duration = Duration::from_secs(60);
+// Between two automatic renewals of one environment's token, whatever the first one did.
+const RENEW_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -58,6 +60,8 @@ pub struct View {
     pub environment_id: String,
     pub threads: Arc<Threads>,
     pub projects: Arc<Projects>,
+    /// When the token of a live source expires, as T3 reports it.
+    pub expires_at: Option<String>,
     /// Filled in by the merge only.
     pub health: Health,
 }
@@ -67,6 +71,16 @@ pub struct View {
 pub struct Health {
     pub local: Phase,
     pub remotes: Vec<Phase>,
+    /// The first token of a live source to expire.
+    pub expires: Option<jiff::Timestamp>,
+}
+
+/// Bumped when `t3-dock auth` saved a token, so the streams waiting for one retry at once
+/// instead of after their backoff.
+static TOKENS: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+pub fn tokens_changed() {
+    TOKENS.send_modify(|generation| *generation += 1);
 }
 
 /// Where a stream comes from.
@@ -137,8 +151,8 @@ impl fmt::Display for Failure {
         match self {
             Self::NotRunning => f.write_str("T3 Code is not reachable"),
             Self::NotLoopback => f.write_str("T3's origin is not loopback, refusing"),
-            Self::NoToken => f.write_str("no saved token, run `t3-dock auth`"),
-            Self::Unauthorized => f.write_str("token rejected or expired, run `t3-dock auth`"),
+            Self::NoToken => f.write_str("no saved token, renew from the tray"),
+            Self::Unauthorized => f.write_str("token rejected or expired, renew from the tray"),
             Self::WrongScope => f.write_str("token is not read-only, refusing to use it"),
             Self::WrongEnvironment => f.write_str("the server is not the environment T3 saved"),
             Self::Ssh(what) => f.write_str(what),
@@ -167,12 +181,20 @@ pub async fn run(t3_home: PathBuf, data: PathBuf, source: Source, views: watch::
     let mut delay = Duration::from_secs(1);
     let mut last_failure = String::new();
     let name = source.name().to_owned();
+    let mut tokens = TOKENS.subscribe();
+    let mut renewal = Renewal {
+        t3_home: t3_home.clone(),
+        data: data.clone(),
+        source: source.clone(),
+        last: None,
+    };
     loop {
+        // A token saved from here on wakes the wait below.
+        tokens.borrow_and_update();
         let mut was_live = false;
         let failure = match prepare(t3_home.clone(), data.clone(), source.clone()).await {
             Ok(prepared) => {
-                let Err(failure) = stream(prepared, &name, &views, &mut was_live).await;
-                failure
+                stream_and_renew(prepared, &name, &views, &mut was_live, &mut renewal).await
             }
             Err(failure) => failure,
         };
@@ -187,8 +209,120 @@ pub async fn run(t3_home: PathBuf, data: PathBuf, source: Source, views: watch::
             log!("{name}: {text}, retrying");
             last_failure = text;
         }
-        sleep(delay).await;
-        delay = (delay * 2).min(source.max_backoff());
+        // A token that worked once and is now rejected has most likely expired. A missing one is
+        // left for the user to set up, and one with a broader scope is refused, not replaced.
+        if matches!(failure, Failure::Unauthorized) && renewal.allowed() {
+            log!("{name}: renewing the token");
+            if renewal.start().await.unwrap_or(false) {
+                delay = Duration::from_secs(1);
+                continue;
+            }
+        }
+        tokio::select! {
+            () = sleep(delay) => delay = (delay * 2).min(source.max_backoff()),
+            _ = tokens.changed() => delay = Duration::from_secs(1),
+        }
+    }
+}
+
+/// Renews one environment's token by itself, at most once per `RENEW_RETRY`.
+struct Renewal {
+    t3_home: PathBuf,
+    data: PathBuf,
+    source: Source,
+    last: Option<Instant>,
+}
+
+impl Renewal {
+    fn allowed(&self) -> bool {
+        self.last
+            .is_none_or(|last| Instant::now() >= last + RENEW_RETRY)
+    }
+
+    /// When to renew a token that T3 says expires at `expires_at`: once it is within
+    /// `auth::RENEW_WITHIN` of expiring, and not sooner than a retry after the last attempt.
+    fn due(&self, expires_at: Option<&str>) -> Option<Instant> {
+        renewal_due(expires_at?, self.last)
+    }
+
+    /// True once the saved token is good.
+    fn start(&mut self) -> tokio::task::JoinHandle<bool> {
+        self.last = Some(Instant::now());
+        let (home, data, source) = (self.t3_home.clone(), self.data.clone(), self.source.clone());
+        tokio::task::spawn_blocking(move || auth::renew(&home, &data, &source))
+    }
+}
+
+fn renewal_due(expires_at: &str, last: Option<Instant>) -> Option<Instant> {
+    let at: jiff::Timestamp = expires_at.parse().ok()?;
+    let left = at.duration_since(jiff::Timestamp::now()) - auth::RENEW_WITHIN;
+    // Negative when already due.
+    let wait = Duration::try_from(left).unwrap_or(Duration::ZERO);
+    let due = Instant::now().checked_add(wait)?;
+    Some(match last {
+        Some(last) => due.max(last + RENEW_RETRY),
+        None => due,
+    })
+}
+
+/// Streams until it fails, renewing the token in the background as its expiry nears. The stream
+/// keeps the session it has, and the next connection uses the new token.
+async fn stream_and_renew(
+    prepared: Prepared,
+    name: &str,
+    views: &watch::Sender<View>,
+    live: &mut bool,
+    renewal: &mut Renewal,
+) -> Failure {
+    let mut due = renewal.due(prepared.expires_at.as_deref());
+    // Not sent yet: the stream sends it with its first live view.
+    views.send_if_modified(|view| {
+        view.expires_at.clone_from(&prepared.expires_at);
+        false
+    });
+    let path = renewal.source.token_path(&renewal.data);
+    let mut tokens = TOKENS.subscribe();
+    let streaming = stream(prepared, name, views, live);
+    tokio::pin!(streaming);
+    let mut renewing: Option<tokio::task::JoinHandle<bool>> = None;
+    // The stream keeps its session, but the token it reports and renews is the saved one.
+    let renewed = |due: &mut Option<Instant>, last: Option<Instant>| {
+        if let Some(at) = auth::saved_expiry(&path) {
+            *due = renewal_due(&at, last);
+            views.send_if_modified(|view| {
+                let changed = view.expires_at.as_deref() != Some(at.as_str());
+                view.expires_at = Some(at);
+                changed
+            });
+        }
+    };
+    loop {
+        tokio::select! {
+            result = &mut streaming => {
+                let Err(failure) = result;
+                return failure;
+            }
+            // The future is built even when the branch is off, so `due` is not unwrapped.
+            () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)),
+                if due.is_some() && renewing.is_none() =>
+            {
+                due = None;
+                log!("{name}: the token expires soon, renewing it");
+                renewing = Some(renewal.start());
+            }
+            done = async { renewing.as_mut().expect("only polled while renewing").await },
+                if renewing.is_some() =>
+            {
+                renewing = None;
+                if matches!(done, Ok(true)) {
+                    renewed(&mut due, renewal.last);
+                } else {
+                    due = renewal.last.map(|last| last + RENEW_RETRY);
+                }
+            }
+            // Renewed from the tray.
+            Ok(()) = tokens.changed(), if renewing.is_none() => renewed(&mut due, renewal.last),
+        }
     }
 }
 
@@ -360,12 +494,12 @@ async fn stream(
                     }
                 }
                 if changed {
-                    views.send_replace(View {
-                        phase: Phase::Live,
-                        environment_id: prepared.environment_id.clone(),
-                        threads: Arc::new(shell.threads.clone()),
-                        projects: Arc::new(shell.projects.clone()),
-                        health: Health::default(),
+                    // The expiry is kept, as a renewal may have changed it.
+                    views.send_modify(|view| {
+                        view.phase = Phase::Live;
+                        view.environment_id.clone_from(&prepared.environment_id);
+                        view.threads = Arc::new(shell.threads.clone());
+                        view.projects = Arc::new(shell.projects.clone());
                     });
                 }
             }
