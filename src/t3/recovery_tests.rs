@@ -1,10 +1,11 @@
 //! The real client against a stand-in T3 on loopback, so recovery is testable without
 //! restarting the T3 Code that the developer is working in.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -17,6 +18,12 @@ use tokio_tungstenite::tungstenite::Message;
 use super::*;
 
 const TOKEN: &str = "invented-token-0123456789";
+/// What the stand-in CLI in `bin/t3.cmd` issues.
+const NEW_TOKEN: &str = "invented-new-token-9876543210";
+const FAR: &str = "2030-01-01T00:00:00Z";
+
+/// The tokens the stand-in accepts, each with its expiry.
+type Accepted = Arc<Mutex<HashMap<String, String>>>;
 
 struct Fake {
     address: SocketAddr,
@@ -26,15 +33,25 @@ struct Fake {
 
 impl Fake {
     async fn start(thread: &'static str) -> Self {
+        Self::accepting(thread, &[(TOKEN, FAR)]).await
+    }
+
+    async fn accepting(thread: &'static str, tokens: &[(&str, &str)]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let accepts_token = Arc::new(AtomicBool::new(true));
         let accepts = accepts_token.clone();
+        let accepted: Accepted = Arc::new(Mutex::new(
+            tokens
+                .iter()
+                .map(|(token, expires)| ((*token).to_owned(), (*expires).to_owned()))
+                .collect(),
+        ));
         let task = tokio::spawn(async move {
             // Dropping the set closes every connection, like T3 quitting.
             let mut connections = JoinSet::new();
             while let Ok((socket, _)) = listener.accept().await {
-                connections.spawn(serve(socket, thread, accepts.clone()));
+                connections.spawn(serve(socket, thread, accepts.clone(), accepted.clone()));
             }
         });
         Self {
@@ -59,7 +76,12 @@ impl Fake {
     }
 }
 
-async fn serve(mut socket: TcpStream, thread: &'static str, accepts: Arc<AtomicBool>) {
+async fn serve(
+    mut socket: TcpStream,
+    thread: &'static str,
+    accepts: Arc<AtomicBool>,
+    accepted: Accepted,
+) {
     let mut start = [0u8; 8];
     while socket
         .peek(&mut start)
@@ -95,14 +117,19 @@ async fn serve(mut socket: TcpStream, thread: &'static str, accepts: Arc<AtomicB
         }
     }
 
-    let authorized =
-        accepts.load(Ordering::SeqCst) && head.contains(&format!("authorization: bearer {TOKEN}"));
+    let expires = accepted
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(token, _)| head.contains(&format!("authorization: bearer {token}")))
+        .map(|(_, expires)| expires.clone());
+    let authorized = accepts.load(Ordering::SeqCst) && expires.is_some();
     let body = if head.starts_with("get /.well-known/t3/environment ") {
         json!({"environmentId": "env-invented", "orchestrationProtocolVersion": 2,
                "capabilities": {"shellThreadFamilies": true, "shellOlderSettled": true}})
     } else if head.starts_with("get /api/auth/session ") {
         json!({"authenticated": authorized, "scopes": ["orchestration:read"],
-               "expiresAt": "2030-01-01T00:00:00Z"})
+               "expiresAt": expires.unwrap_or_else(|| FAR.to_owned())})
     } else if head.starts_with("post /api/auth/websocket-ticket ") && authorized {
         json!({"ticket": "invented ticket+/="})
     } else {
@@ -181,14 +208,69 @@ fn has_updated(view: &View, thread: &str) -> bool {
             .is_some_and(|thread| thread.title.as_deref() == Some("After"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn survives_a_restart_on_another_port_and_a_renewed_token() {
-    let root = std::env::temp_dir().join(format!("t3-dock-test-{}", std::process::id()));
+/// A T3 home with a stand-in CLI that issues `NEW_TOKEN`, and a data folder holding `token`.
+fn folders(test: &str, token: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("t3-dock-{test}-{}", std::process::id()));
     let (home, data) = (root.join("home"), root.join("data"));
     std::fs::create_dir_all(home.join("userdata")).unwrap();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-    let sealed = crate::win::protect(TOKEN.as_bytes()).unwrap();
+    std::fs::write(home.join("bin/t3.cmd"), format!("@echo {NEW_TOKEN}\r\n")).unwrap();
+    let sealed = crate::win::protect(token.as_bytes()).unwrap();
     std::fs::write(data.join("token.dpapi"), &sealed).unwrap();
+    (root, home, data)
+}
+
+fn saved_token(data: &Path) -> Option<String> {
+    let sealed = std::fs::read(data.join("token.dpapi")).ok()?;
+    String::from_utf8(crate::win::unprotect(&sealed)?).ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renews_a_token_before_it_expires() {
+    let (root, home, data) = folders("expiring", TOKEN);
+    let soon = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)).to_string();
+    let fake = Fake::accepting("thread:one", &[(TOKEN, &soon), (NEW_TOKEN, FAR)]).await;
+    fake.publish(&home);
+    let (views_tx, mut views) = watch::channel(View::default());
+    let client = tokio::spawn(run(home.clone(), data.clone(), Source::Local, views_tx));
+    until(&mut views, |view| has_updated(view, "thread:one")).await;
+
+    timeout(Duration::from_secs(30), async {
+        while saved_token(&data).as_deref() != Some(NEW_TOKEN) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the token was not renewed");
+    // Renewing does not drop the live stream.
+    assert_eq!(views.borrow().phase, Phase::Live);
+
+    client.abort();
+    fake.quit().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renews_a_rejected_token_by_itself() {
+    let (root, home, data) = folders("rejected", "invented-expired-token-0123");
+    let fake = Fake::accepting("thread:one", &[(NEW_TOKEN, FAR)]).await;
+    fake.publish(&home);
+    let (views_tx, mut views) = watch::channel(View::default());
+    let client = tokio::spawn(run(home.clone(), data.clone(), Source::Local, views_tx));
+    until(&mut views, |view| has_updated(view, "thread:one")).await;
+    assert_eq!(saved_token(&data).as_deref(), Some(NEW_TOKEN));
+
+    client.abort();
+    fake.quit().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn survives_a_restart_on_another_port_and_a_renewed_token() {
+    let (root, home, data) = folders("restart", TOKEN);
+    // No CLI, so the rejected token stays rejected until the test accepts it again.
+    std::fs::remove_file(home.join("bin/t3.cmd")).unwrap();
 
     let first = Fake::start("thread:first").await;
     first.publish(&home);

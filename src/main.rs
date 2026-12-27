@@ -33,7 +33,7 @@ use crate::log::log;
 const USAGE: &str = "usage:
   t3-dock [run]      show threads on the Stream Dock
   t3-dock settings   rebind the controls and change preferences
-  t3-dock auth       create or check the read-only T3 token
+  t3-dock auth       create or renew the read-only T3 tokens
   t3-dock stop       stop the running instance";
 
 const RESUME_GAP: Duration = Duration::from_secs(60);
@@ -125,7 +125,10 @@ fn execute(cli: Cli) -> Result<(), String> {
 
     match cli {
         Cli::Settings => settings::run(&data),
-        Cli::Auth => t3::auth::setup(&t3_home, &data),
+        Cli::Auth => match t3::auth::setup(&t3_home, &data) {
+            outcome if outcome.failed == 0 => Ok(()),
+            outcome => Err(outcome.summary()),
+        },
         Cli::Stop => stop(),
         Cli::Run => {
             let instance = win::Instance::claim().ok_or("t3-dock is already running")?;
@@ -271,7 +274,7 @@ async fn run(instance: &win::Instance, t3_home: PathBuf, data: PathBuf) -> Resul
             summary = now_showing;
             log!("{summary}");
         }
-        let text = tray_status(&health, connected);
+        let text = tray_status(&health, connected, Timestamp::now());
         if text != tray_text {
             tray.set_status(text.clone());
             tray_text = text;
@@ -313,7 +316,7 @@ fn phase_text(phase: t3::Phase) -> &'static str {
     }
 }
 
-fn tray_status(health: &t3::Health, connected: Option<model::Model>) -> String {
+fn tray_status(health: &t3::Health, connected: Option<model::Model>, now: Timestamp) -> String {
     let device = match connected {
         Some(model) => format!("{} connected", model.name()),
         None => "Stream Dock not connected".to_owned(),
@@ -338,12 +341,39 @@ fn tray_status(health: &t3::Health, connected: Option<model::Model>) -> String {
             text.push_str(&format!(" ({tokens} need a token)"));
         }
     }
+    if let Some(left) = health.expires.map(|at| at.duration_since(now))
+        && left < t3::auth::RENEW_WITHIN
+    {
+        let days = left.as_hours().max(0) / 24;
+        text.push_str(&match days {
+            0 => ", a token expires today".to_owned(),
+            1 => ", a token expires in 1 day".to_owned(),
+            days => format!(", a token expires in {days} days"),
+        });
+    }
     format!("{text}, {device}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_session_variable;
+    use super::*;
+
+    #[test]
+    fn the_tray_warns_before_a_token_expires() {
+        let now: Timestamp = "2026-12-20T10:00:00Z".parse().unwrap();
+        let health = |expires: &str| t3::Health {
+            local: t3::Phase::Live,
+            remotes: vec![t3::Phase::Live, t3::Phase::NeedsToken],
+            expires: Some(expires.parse().unwrap()),
+        };
+        assert_eq!(
+            tray_status(&health("2026-12-23T08:20:00Z"), None, now),
+            "T3 connected, remotes 1/2 connected (1 need a token), a token expires in 2 days, \
+             Stream Dock not connected"
+        );
+        assert!(tray_status(&health("2026-12-20T18:00:00Z"), None, now).contains("expires today"));
+        assert!(!tray_status(&health("2027-01-19T10:00:00Z"), None, now).contains("expires"));
+    }
 
     #[test]
     fn session_variables_do_not_reach_the_deep_link() {

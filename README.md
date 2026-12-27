@@ -98,11 +98,11 @@ On the first page an active thread keeps its key. An idle one gives its key to a
 active, and a finished one also to a thread that needs you. Other pages don't change while you look at
 them. Subagents fold into their parent.
 
-The tray menu shows the connection state, opens the settings, sets up or renews the token, opens the
+The tray menu shows the connection state, opens the settings, renews the T3 tokens, opens the
 log, turns start at login on or off (off by default) and quits. The same exe has three subcommands:
 
     t3-dock settings   open the settings window
-    t3-dock auth       create or check the T3 tokens
+    t3-dock auth       create or renew the T3 tokens
     t3-dock stop       stop the running instance and blank the keys
 
 It is a GUI program, so PowerShell doesn't wait for it. Add `| Out-Host` to wait.
@@ -110,7 +110,14 @@ It is a GUI program, so PowerShell doesn't wait for it. Add `| Out-Host` to wait
 `auth` and the tray item ask T3's CLI for a 30-day token with only `orchestration:read`, labeled
 `t3-dock`, and save it encrypted for your Windows user (DPAPI). That scope can also read files and
 thread contents, so t3-dock sends it only to loopback. Revoke it in T3 Code under Settings >
-Connections. A working token is kept, so renewing does something only once it has expired.
+Connections.
+
+While t3-dock runs it renews each token by itself 7 days before it expires, and once more if T3
+rejects one that worked before, at most once an hour per environment. A remote is renewed over
+SSH, like the first time. An environment with no token at all is left for you to set up from the
+tray. The tray item renews any token with less than 7 days left and shows what it did. The tray
+status warns when a token expires within 7 days, which means renewing it failed. A remote that
+needs a token shows "NO TOKEN" over key 1, or at the top of the side display.
 
 ### Remote environments
 

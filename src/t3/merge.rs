@@ -84,6 +84,7 @@ impl Merger {
                 environment_id: remote.environment_id.clone(),
                 threads: Arc::new(threads),
                 projects: Arc::new(projects),
+                expires_at: view.expires_at.clone(),
                 health: Health::default(),
             },
         );
@@ -102,8 +103,12 @@ impl Merger {
             .filter(|view| view.phase == Phase::Live);
         let (mut threads, mut projects) = (Threads::new(), Projects::new());
         let mut any_live = false;
+        let mut expires: Option<jiff::Timestamp> = None;
         for view in live {
             any_live = true;
+            if let Some(at) = view.expires_at.as_deref().and_then(|at| at.parse().ok()) {
+                expires = Some(expires.map_or(at, |first| first.min(at)));
+            }
             threads.extend(view.threads.iter().map(|(id, t)| (id.clone(), t.clone())));
             projects.extend(view.projects.iter().map(|(id, n)| (id.clone(), n.clone())));
         }
@@ -117,9 +122,11 @@ impl Merger {
             environment_id: self.local.environment_id.clone(),
             threads: Arc::new(threads),
             projects: Arc::new(projects),
+            expires_at: None,
             health: Health {
                 local: self.local.phase,
                 remotes: remotes.iter().map(|view| view.phase).collect(),
+                expires,
             },
         }
     }
@@ -290,6 +297,7 @@ mod tests {
             environment_id: environment.into(),
             threads: Arc::new(threads),
             projects: Arc::new(HashMap::from([("p".to_owned(), "Proj".to_owned())])),
+            expires_at: None,
             health: Health::default(),
         }
     }

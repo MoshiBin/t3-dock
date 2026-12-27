@@ -4,6 +4,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use super::http::{Api, Session, server_address};
 use super::{Failure, Source, catalog, reach, ssh};
@@ -13,7 +14,12 @@ use crate::win;
 const SCOPE: &str = "orchestration:read";
 const LABEL: &str = "t3-dock";
 const TTL: &str = "30d";
+/// A token closer than this to expiring is replaced, so renewing ahead of time does something.
+pub const RENEW_WITHIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(7 * 24);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// One environment at a time, so the tray and an automatic renewal never write the same file.
+static ISSUING: Mutex<()> = Mutex::new(());
 
 /// Finds the remote's T3 CLI the way the desktop client runs it: an installed `t3`, else the
 /// runner the client left in `ssh-launch`. The scope is fixed here, as for the local CLI.
@@ -60,20 +66,62 @@ pub fn check(session: &Session) -> Result<(), Failure> {
     }
 }
 
-/// `t3-dock auth`: for the local server and each remote one in T3's catalog, keeps a working
-/// token, otherwise issues one. One environment failing does not stop the others.
-pub fn setup(t3_home: &Path, data: &Path) -> Result<(), String> {
-    let mut failed = Vec::new();
-    if let Err(error) = setup_one(t3_home, data, &Source::Local) {
-        log!("auth: {error}");
-        failed.push("local");
+/// What one run of `setup` did, environment by environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub issued: usize,
+    pub kept: usize,
+    pub failed: usize,
+}
+
+impl Outcome {
+    /// Such as "2 renewed, 1 still valid, 1 failed (see the log)".
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.issued > 0 {
+            parts.push(format!("{} renewed", self.issued));
+        }
+        if self.kept > 0 {
+            parts.push(format!("{} still valid", self.kept));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} failed (see the log)", self.failed));
+        }
+        if parts.is_empty() {
+            "nothing to renew".to_owned()
+        } else {
+            parts.join(", ")
+        }
     }
+}
+
+enum Done {
+    Issued,
+    Kept,
+}
+
+/// `t3-dock auth`: for the local server and each remote one in T3's catalog, keeps a token that
+/// is not about to expire, otherwise issues one. One environment failing does not stop the others.
+pub fn setup(t3_home: &Path, data: &Path) -> Outcome {
+    let mut outcome = Outcome::default();
+    let mut count = |result: Result<Done, String>, prefix: &str| match result {
+        Ok(Done::Issued) => {
+            outcome.issued += 1;
+            // The streams waiting for a token retry now, not after their backoff.
+            super::tokens_changed();
+        }
+        Ok(Done::Kept) => outcome.kept += 1,
+        Err(error) => {
+            log!("{prefix}: {error}");
+            outcome.failed += 1;
+        }
+    };
+    count(setup_one(t3_home, data, &Source::Local), "auth");
     let remotes = match catalog::load(t3_home) {
         Ok(found) => found.remotes,
         Err(catalog::CatalogError::Missing) => Vec::new(),
         Err(error) => {
-            log!("auth: {error}");
-            failed.push("catalog");
+            count(Err(error.to_string()), "auth catalog");
             Vec::new()
         }
     };
@@ -81,22 +129,45 @@ pub fn setup(t3_home: &Path, data: &Path) -> Result<(), String> {
     for (index, remote) in remotes.into_iter().enumerate() {
         let name = format!("t3 remote {}", index + 1);
         let source = Source::Remote { name, remote };
-        if let Err(error) = setup_one(t3_home, data, &source) {
-            log!("auth {}: {error}", source.name());
-            failed.push("remote");
-        }
+        let prefix = format!("auth {}", source.name());
+        count(setup_one(t3_home, data, &source), &prefix);
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} of the environments failed, see above",
-            failed.len()
-        ))
+    log!("auth: {}", outcome.summary());
+    outcome
+}
+
+/// The automatic renewal of one environment's token, while the app runs: before it expires, or
+/// once it has been rejected. True when the saved token is good now, whoever saved it.
+pub fn renew(t3_home: &Path, data: &Path, source: &Source) -> bool {
+    match setup_one(t3_home, data, source) {
+        Ok(Done::Issued) => {
+            super::tokens_changed();
+            true
+        }
+        Ok(Done::Kept) => true,
+        Err(error) => {
+            log!("auth {}: automatic renewal failed: {error}", source.name());
+            false
+        }
     }
 }
 
-fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<(), String> {
+/// True when the token expires within `RENEW_WITHIN` of `now`, or at a time T3 did not say.
+pub fn expires_soon(session: &Session, now: jiff::Timestamp) -> bool {
+    match session
+        .expires_at
+        .as_deref()
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+    {
+        Some(at) => at.duration_since(now) < RENEW_WITHIN,
+        None => false,
+    }
+}
+
+fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<Done, String> {
+    let _issuing = ISSUING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = match source {
         Source::Local => "auth".to_owned(),
         Source::Remote { name, .. } => format!("auth {name}"),
@@ -114,12 +185,15 @@ fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<(), String>
     let path = source.token_path(data);
 
     match load(&path).and_then(|token| verify(&api, &token)) {
+        Ok(session) if expires_soon(&session, jiff::Timestamp::now()) => {
+            log!("{prefix}: token expires {}, renewing", expiry(&session));
+        }
         Ok(session) => {
             log!(
                 "{prefix}: existing token works, expires {}",
                 expiry(&session)
             );
-            return Ok(());
+            return Ok(Done::Kept);
         }
         Err(Failure::NoToken | Failure::Unauthorized | Failure::WrongScope) => {}
         Err(error) => return Err(format!("could not check the existing token: {error}")),
@@ -147,7 +221,7 @@ fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<(), String>
         "{prefix}: created an {SCOPE} token labeled {LABEL}, expires {}",
         expiry(&session)
     );
-    Ok(())
+    Ok(Done::Issued)
 }
 
 fn issue_remote(target: &catalog::SshTarget) -> Result<Token, String> {
@@ -207,6 +281,37 @@ mod tests {
             scopes: Some(scopes.iter().map(|scope| (*scope).to_owned()).collect()),
             expires_at: None,
         }
+    }
+
+    fn expiring(at: &str) -> Session {
+        Session {
+            expires_at: Some(at.to_owned()),
+            ..session(true, &[SCOPE])
+        }
+    }
+
+    #[test]
+    fn a_token_near_its_expiry_is_renewed() {
+        let now: jiff::Timestamp = "2026-12-20T10:00:00Z".parse().unwrap();
+        assert!(expires_soon(&expiring("2026-12-23T08:20:00.455Z"), now));
+        assert!(expires_soon(&expiring("2026-12-19T08:20:00Z"), now));
+        assert!(!expires_soon(&expiring("2027-01-19T08:20:00Z"), now));
+        assert!(!expires_soon(&session(true, &[SCOPE]), now));
+    }
+
+    #[test]
+    fn the_outcome_reads_as_a_sentence() {
+        let outcome = |issued, kept, failed| Outcome {
+            issued,
+            kept,
+            failed,
+        };
+        assert_eq!(outcome(0, 0, 0).summary(), "nothing to renew");
+        assert_eq!(outcome(4, 0, 0).summary(), "4 renewed");
+        assert_eq!(
+            outcome(1, 2, 1).summary(),
+            "1 renewed, 2 still valid, 1 failed (see the log)"
+        );
     }
 
     #[test]
