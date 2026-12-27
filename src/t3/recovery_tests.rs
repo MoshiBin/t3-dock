@@ -243,7 +243,8 @@ async fn renews_a_token_before_it_expires() {
     })
     .await
     .expect("the token was not renewed");
-    // Renewing does not drop the live stream.
+    // Renewing does not drop the live stream, which now reports the new token's expiry.
+    until(&mut views, |view| view.expires_at.as_deref() == Some(FAR)).await;
     assert_eq!(views.borrow().phase, Phase::Live);
 
     client.abort();

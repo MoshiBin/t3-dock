@@ -242,15 +242,7 @@ impl Renewal {
     /// When to renew a token that T3 says expires at `expires_at`: once it is within
     /// `auth::RENEW_WITHIN` of expiring, and not sooner than a retry after the last attempt.
     fn due(&self, expires_at: Option<&str>) -> Option<Instant> {
-        let at: jiff::Timestamp = expires_at?.parse().ok()?;
-        let left = at.duration_since(jiff::Timestamp::now()) - auth::RENEW_WITHIN;
-        // Negative when already due.
-        let wait = Duration::try_from(left).unwrap_or(Duration::ZERO);
-        let due = Instant::now().checked_add(wait)?;
-        Some(match self.last {
-            Some(last) => due.max(last + RENEW_RETRY),
-            None => due,
-        })
+        renewal_due(expires_at?, self.last)
     }
 
     /// True once the saved token is good.
@@ -259,6 +251,18 @@ impl Renewal {
         let (home, data, source) = (self.t3_home.clone(), self.data.clone(), self.source.clone());
         tokio::task::spawn_blocking(move || auth::renew(&home, &data, &source))
     }
+}
+
+fn renewal_due(expires_at: &str, last: Option<Instant>) -> Option<Instant> {
+    let at: jiff::Timestamp = expires_at.parse().ok()?;
+    let left = at.duration_since(jiff::Timestamp::now()) - auth::RENEW_WITHIN;
+    // Negative when already due.
+    let wait = Duration::try_from(left).unwrap_or(Duration::ZERO);
+    let due = Instant::now().checked_add(wait)?;
+    Some(match last {
+        Some(last) => due.max(last + RENEW_RETRY),
+        None => due,
+    })
 }
 
 /// Streams until it fails, renewing the token in the background as its expiry nears. The stream
@@ -271,9 +275,27 @@ async fn stream_and_renew(
     renewal: &mut Renewal,
 ) -> Failure {
     let mut due = renewal.due(prepared.expires_at.as_deref());
+    // Not sent yet: the stream sends it with its first live view.
+    views.send_if_modified(|view| {
+        view.expires_at.clone_from(&prepared.expires_at);
+        false
+    });
+    let path = renewal.source.token_path(&renewal.data);
+    let mut tokens = TOKENS.subscribe();
     let streaming = stream(prepared, name, views, live);
     tokio::pin!(streaming);
     let mut renewing: Option<tokio::task::JoinHandle<bool>> = None;
+    // The stream keeps its session, but the token it reports and renews is the saved one.
+    let renewed = |due: &mut Option<Instant>, last: Option<Instant>| {
+        if let Some(at) = auth::saved_expiry(&path) {
+            *due = renewal_due(&at, last);
+            views.send_if_modified(|view| {
+                let changed = view.expires_at.as_deref() != Some(at.as_str());
+                view.expires_at = Some(at);
+                changed
+            });
+        }
+    };
     loop {
         tokio::select! {
             result = &mut streaming => {
@@ -292,10 +314,14 @@ async fn stream_and_renew(
                 if renewing.is_some() =>
             {
                 renewing = None;
-                if !matches!(done, Ok(true)) {
+                if matches!(done, Ok(true)) {
+                    renewed(&mut due, renewal.last);
+                } else {
                     due = renewal.last.map(|last| last + RENEW_RETRY);
                 }
             }
+            // Renewed from the tray.
+            Ok(()) = tokens.changed(), if renewing.is_none() => renewed(&mut due, renewal.last),
         }
     }
 }
@@ -468,13 +494,12 @@ async fn stream(
                     }
                 }
                 if changed {
-                    views.send_replace(View {
-                        phase: Phase::Live,
-                        environment_id: prepared.environment_id.clone(),
-                        threads: Arc::new(shell.threads.clone()),
-                        projects: Arc::new(shell.projects.clone()),
-                        expires_at: prepared.expires_at.clone(),
-                        health: Health::default(),
+                    // The expiry is kept, as a renewal may have changed it.
+                    views.send_modify(|view| {
+                        view.phase = Phase::Live;
+                        view.environment_id.clone_from(&prepared.environment_id);
+                        view.threads = Arc::new(shell.threads.clone());
+                        view.projects = Arc::new(shell.projects.clone());
                     });
                 }
             }

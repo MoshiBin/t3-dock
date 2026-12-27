@@ -1,10 +1,12 @@
 //! The read-only T3 tokens, one per environment: issued by T3's CLI, locally or over SSH on a
 //! remote, kept with DPAPI, shown to nobody.
 
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use super::http::{Api, Session, server_address};
 use super::{Failure, Source, catalog, reach, ssh};
@@ -20,6 +22,20 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// One environment at a time, so the tray and an automatic renewal never write the same file.
 static ISSUING: Mutex<()> = Mutex::new(());
+
+/// When each saved token expires, as T3 said when it was last checked, by token file. A live
+/// stream reads it after a renewal, so it does not keep reporting the token it replaced.
+static EXPIRIES: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+pub fn saved_expiry(path: &Path) -> Option<String> {
+    EXPIRIES.lock().ok()?.get(path).cloned()
+}
+
+fn remember_expiry(path: &Path, session: &Session) {
+    if let (Some(at), Ok(mut expiries)) = (&session.expires_at, EXPIRIES.lock()) {
+        expiries.insert(path.to_owned(), at.clone());
+    }
+}
 
 /// Finds the remote's T3 CLI the way the desktop client runs it: an installed `t3`, else the
 /// runner the client left in `ssh-launch`. The scope is fixed here, as for the local CLI.
@@ -105,11 +121,7 @@ enum Done {
 pub fn setup(t3_home: &Path, data: &Path) -> Outcome {
     let mut outcome = Outcome::default();
     let mut count = |result: Result<Done, String>, prefix: &str| match result {
-        Ok(Done::Issued) => {
-            outcome.issued += 1;
-            // The streams waiting for a token retry now, not after their backoff.
-            super::tokens_changed();
-        }
+        Ok(Done::Issued) => outcome.issued += 1,
         Ok(Done::Kept) => outcome.kept += 1,
         Err(error) => {
             log!("{prefix}: {error}");
@@ -140,11 +152,7 @@ pub fn setup(t3_home: &Path, data: &Path) -> Outcome {
 /// once it has been rejected. True when the saved token is good now, whoever saved it.
 pub fn renew(t3_home: &Path, data: &Path, source: &Source) -> bool {
     match setup_one(t3_home, data, source) {
-        Ok(Done::Issued) => {
-            super::tokens_changed();
-            true
-        }
-        Ok(Done::Kept) => true,
+        Ok(Done::Issued | Done::Kept) => true,
         Err(error) => {
             log!("auth {}: automatic renewal failed: {error}", source.name());
             false
@@ -193,6 +201,7 @@ fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<Done, Strin
                 "{prefix}: existing token works, expires {}",
                 expiry(&session)
             );
+            remember_expiry(&path, &session);
             return Ok(Done::Kept);
         }
         Err(Failure::NoToken | Failure::Unauthorized | Failure::WrongScope) => {}
@@ -214,9 +223,14 @@ fn setup_one(t3_home: &Path, data: &Path, source: &Source) -> Result<Done, Strin
     std::fs::write(&staged, sealed)
         .and_then(|()| std::fs::rename(&staged, &path))
         .map_err(|_| "cannot save the token")?;
+    // The streams waiting for a token retry now, not after their backoff.
+    super::tokens_changed();
 
     let session = verify(&api, &token)
         .map_err(|error| format!("saved the new token, but checking it failed: {error}"))?;
+    remember_expiry(&path, &session);
+    // Again, for the live streams, which now find the new expiry.
+    super::tokens_changed();
     log!(
         "{prefix}: created an {SCOPE} token labeled {LABEL}, expires {}",
         expiry(&session)
