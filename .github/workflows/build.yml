@@ -31,7 +31,8 @@ jobs:
         run: |
           gh release download "$LLVM_MINGW_VERSION" -R mstorsjo/llvm-mingw \
             -p "$LLVM_MINGW.zip" -D "$RUNNER_TEMP"
-          unzip -q "$RUNNER_TEMP/$LLVM_MINGW.zip" -d "$RUNNER_TEMP"
+          # Windows' own bsdtar reads zip files. The runner image no longer has unzip.
+          /c/Windows/System32/tar.exe -xf "$RUNNER_TEMP/$LLVM_MINGW.zip" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust (gnullvm host)
